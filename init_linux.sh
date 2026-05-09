@@ -1,7 +1,7 @@
 #!/bin/bash
 #
 # Linux 服务器初始化脚本
-# 兼容: Ubuntu / Debian / CentOS / Rocky / AlmaLinux
+# 兼容: Ubuntu / Debian / CentOS / Rocky / AlmaLinux / Arch Linux
 # 特性: 幂等性 / 最小侵入式 / 安全备份 / 交互式菜单
 #
 
@@ -11,8 +11,8 @@ set -o pipefail
 # ==================== 全局配置 ====================
 
 readonly SCRIPT_NAME="Linux Init Script"
-readonly SCRIPT_VERSION="1.0.0"
-readonly SCRIPT_DATE="2026-04-24"
+readonly SCRIPT_VERSION="1.1.0"
+readonly SCRIPT_DATE="2026-05-09"
 
 # 颜色定义
 readonly COLOR_RED='\033[0;31m'
@@ -228,7 +228,7 @@ get_distro_info() {
     . /etc/os-release
     
     DISTRO_ID="$ID"
-    DISTRO_VERSION_ID="$VERSION_ID"
+    DISTRO_VERSION_ID="${VERSION_ID:-rolling}" # Arch 通常没有 VERSION_ID
     DISTRO_NAME="${PRETTY_NAME:-$ID}"
     DISTRO_ID_LIKE="${ID_LIKE:-}"
     DISTRO_VERSION="${VERSION_ID%%.*}"
@@ -242,27 +242,33 @@ get_distro_info() {
     fi
 }
 
-get_pkg_manager() {
-    if [[ "$DISTRO_ID" == "ubuntu" || "$DISTRO_ID" == "debian" || "$DISTRO_ID_LIKE" =~ debian ]]; then
-        PKG_MANAGER="apt"
-    elif [[ "$DISTRO_ID" == "centos" || "$DISTRO_ID" == "rocky" || "$DISTRO_ID" == "almalinux" || "$DISTRO_ID" == "rhel" || "$DISTRO_ID_LIKE" =~ rhel ]]; then
-        if command_exists dnf; then
-            PKG_MANAGER="dnf"
-        else
-            PKG_MANAGER="yum"
-        fi
-    else
-        log_error "不支持的发行版: $DISTRO_ID"
-        exit 1
-    fi
-}
-
 is_debian_family() {
     [[ "$DISTRO_ID" == "ubuntu" || "$DISTRO_ID" == "debian" || "$DISTRO_ID_LIKE" =~ debian ]]
 }
 
 is_redhat_family() {
     [[ "$DISTRO_ID" == "centos" || "$DISTRO_ID" == "rocky" || "$DISTRO_ID" == "almalinux" || "$DISTRO_ID" == "rhel" || "$DISTRO_ID_LIKE" =~ rhel ]]
+}
+
+is_arch_family() {
+    [[ "$DISTRO_ID" == "arch" || "$DISTRO_ID_LIKE" =~ arch || "$DISTRO_ID" == "manjaro" ]]
+}
+
+get_pkg_manager() {
+    if is_debian_family; then
+        PKG_MANAGER="apt"
+    elif is_redhat_family; then
+        if command_exists dnf; then
+            PKG_MANAGER="dnf"
+        else
+            PKG_MANAGER="yum"
+        fi
+    elif is_arch_family; then
+        PKG_MANAGER="pacman"
+    else
+        log_error "不支持的发行版: $DISTRO_ID"
+        exit 1
+    fi
 }
 
 # ==================== 状态检测函数 ====================
@@ -296,6 +302,7 @@ check_dir_status() {
 check_mirror_status() {
     local sources_list="/etc/apt/sources.list"
     local repo_dir="/etc/yum.repos.d"
+    local mirrorlist="/etc/pacman.d/mirrorlist"
     
     if is_debian_family; then
         if [[ -f "$sources_list" ]] && grep -qF "$MARKER_PREFIX" "$sources_list" 2>/dev/null; then
@@ -312,6 +319,12 @@ check_mirror_status() {
             fi
         done
         if [[ "$found" == true ]]; then
+            STATUS_MIRROR="已配置"
+        else
+            STATUS_MIRROR="未配置"
+        fi
+    elif is_arch_family; then
+        if [[ -f "$mirrorlist" ]] && grep -qF "$MARKER_PREFIX" "$mirrorlist" 2>/dev/null; then
             STATUS_MIRROR="已配置"
         else
             STATUS_MIRROR="未配置"
@@ -333,7 +346,6 @@ check_docker_status() {
 
 check_all_status() {
     check_ssh_status
-    check_dir_status
     check_dir_status
     check_mirror_status
     check_docker_status
@@ -666,6 +678,41 @@ configure_yum_mirror() {
     fi
 }
 
+configure_pacman_mirror() {
+    local mirror="$1"
+    local mirror_url
+    
+    case "$mirror" in
+        tsinghua) mirror_url="Server = https://mirrors.tuna.tsinghua.edu.cn/archlinux/\$repo/os/\$arch" ;;
+        ustc)     mirror_url="Server = https://mirrors.ustc.edu.cn/archlinux/\$repo/os/\$arch" ;;
+        aliyun)   mirror_url="Server = https://mirrors.aliyun.com/archlinux/\$repo/os/\$arch" ;;
+        *)
+            log_error "无效的镜像源: $mirror"
+            return 1
+            ;;
+    esac
+    
+    local mirrorlist="/etc/pacman.d/mirrorlist"
+    
+    backup_file "$mirrorlist"
+    
+    cat > "$mirrorlist" <<EOF
+# $MARKER_PREFIX - Arch Linux Mirrorlist
+# Mirror: $mirror
+
+$mirror_url
+EOF
+
+    log_done "已更新 Pacman 源配置"
+    
+    log_info "正在更新软件包缓存..."
+    if pacman -Syy; then
+        log_done "软件包缓存更新成功"
+    else
+        log_warn "软件包缓存更新失败，请检查网络连接"
+    fi
+}
+
 configure_centos_repo() {
     local mirror_url="$1"
     local version="$2"
@@ -792,6 +839,8 @@ configure_mirror() {
         configure_apt_mirror "$mirror"
     elif is_redhat_family; then
         configure_yum_mirror "$mirror"
+    elif is_arch_family; then
+        configure_pacman_mirror "$mirror"
     else
         log_error "不支持的发行版: $DISTRO_ID"
         return 1
@@ -823,6 +872,8 @@ install_docker() {
         install_docker_debian
     elif is_redhat_family; then
         install_docker_redhat
+    elif is_arch_family; then
+        install_docker_arch
     else
         log_error "不支持的发行版: $DISTRO_ID"
         return 1
@@ -911,6 +962,12 @@ install_docker_redhat() {
     fi
     
     $PKG_MANAGER install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+}
+
+install_docker_arch() {
+    log_info "安装 Docker (Arch Linux)..."
+    # Arch 的官方仓库原生包含 docker, docker-compose 和 docker-buildx
+    pacman -Sy --noconfirm docker docker-compose docker-buildx
 }
 
 # ==================== 执行全部初始化 ====================
