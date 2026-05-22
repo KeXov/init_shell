@@ -1,25 +1,17 @@
-#!/bin/bash
-# 
-# Linux 服务器初始化脚本
-# 兼容: Ubuntu / Debian / CentOS / Rocky / AlmaLinux / Arch Linux
-# 特性: 幂等性 / 最小侵入式 / 安全备份 / 交互式菜单
-#
+#!/usr/bin/env bash
 
-set -e
-set -o pipefail
+set -uo pipefail
 
-# ==================== 全局配置 ====================
+IFS=$'\n\t'
 
 readonly SCRIPT_NAME="Linux Init Script"
-readonly SCRIPT_VERSION="1.2.0"
-readonly SCRIPT_DATE="2026-05-22"
+readonly SCRIPT_VERSION="3.0.0"
 
 readonly COLOR_RED='\033[0;31m'
 readonly COLOR_GREEN='\033[0;32m'
 readonly COLOR_YELLOW='\033[1;33m'
 readonly COLOR_BLUE='\033[0;34m'
 readonly COLOR_CYAN='\033[0;36m'
-readonly COLOR_MAGENTA='\033[0;35m'
 readonly COLOR_NC='\033[0m'
 
 readonly MARKER_PREFIX="# INIT_SCRIPT_MANAGED"
@@ -33,20 +25,37 @@ DISTRO_ID_LIKE=""
 PKG_MANAGER=""
 
 STATUS_SSH=""
-STATUS_DIR=""
 STATUS_MIRROR=""
 STATUS_DOCKER=""
 
-# ==================== 日志函数 ====================
+TEMP_FILES=()
 
-log_info()  { echo -e "${COLOR_GREEN}[INFO]${COLOR_NC} $*"; }
-log_warn()  { echo -e "${COLOR_YELLOW}[WARN]${COLOR_NC} $*"; }
-log_error() { echo -e "${COLOR_RED}[ERROR]${COLOR_NC} $*" >&2; }
+cleanup() {
+    for file in "${TEMP_FILES[@]:-}"; do
+        [[ -f "$file" ]] && rm -f "$file"
+    done
+}
 
-log_debug() {
-    if [[ ${DEBUG:-0} -eq 1 ]]; then
-        echo -e "${COLOR_CYAN}[DEBUG]${COLOR_NC} $*"
-    fi
+trap cleanup EXIT
+
+log_info() {
+    echo -e "${COLOR_GREEN}[INFO]${COLOR_NC} $*"
+}
+
+log_warn() {
+    echo -e "${COLOR_YELLOW}[WARN]${COLOR_NC} $*"
+}
+
+log_error() {
+    echo -e "${COLOR_RED}[ERROR]${COLOR_NC} $*" >&2
+}
+
+log_done() {
+    log_info "✓ $*"
+}
+
+log_skip() {
+    log_info "✓ 跳过: $*"
 }
 
 log_step() {
@@ -57,187 +66,222 @@ log_step() {
     echo ""
 }
 
-log_skip() { log_info "✓ 已完成，跳过: $*"; }
-log_done() { log_info "✓ 完成: $*"; }
-print_line() { echo -e "${COLOR_CYAN}────────────────────────────────────────${COLOR_NC}"; }
+print_line() {
+    echo -e "${COLOR_CYAN}────────────────────────────────────────${COLOR_NC}"
+}
 
-# ==================== 工具函数 ====================
+command_exists() {
+    command -v "$1" >/dev/null 2>&1
+}
+
+create_temp_file() {
+    local tmp
+    tmp=$(mktemp)
+
+    TEMP_FILES+=("$tmp")
+
+    echo "$tmp"
+}
 
 confirm() {
     local prompt="$1"
     local default="${2:-n}"
-    local choice
-    
+    local choice=""
+
     if [[ "$default" == "y" ]]; then
-        read -r -p "$prompt [Y/n]: " choice
+        read -r -p "$prompt [Y/n]: " choice || true
+
         [[ -z "$choice" || "$choice" =~ ^[Yy]$ ]]
+
     else
-        read -r -p "$prompt [y/N]: " choice
+        read -r -p "$prompt [y/N]: " choice || true
+
         [[ "$choice" =~ ^[Yy]$ ]]
     fi
 }
 
 backup_file() {
     local file="$1"
-    local backup_dir="${2:-}"
+
     [[ ! -f "$file" ]] && return 0
-    
-    local timestamp=$(date +%Y%m%d_%H%M%S)
-    local backup_file
-    
-    if [[ -n "$backup_dir" ]]; then
-        mkdir -p "$backup_dir"
-        backup_file="${backup_dir}/$(basename "$file").${timestamp}"
-    else
-        backup_file="${file}.bak.${timestamp}"
-    fi
-    
-    if cp -p "$file" "$backup_file"; then
-        log_info "已备份: $backup_file"
-        return 0
+
+    local timestamp
+    timestamp=$(date +%Y%m%d_%H%M%S)
+
+    local backup_file="${file}.bak.${timestamp}"
+
+    if cp -a "$file" "$backup_file"; then
+        log_done "备份: $backup_file"
     else
         log_error "备份失败: $file"
         return 1
     fi
 }
 
-backup_dir() {
-    local dir="$1"
-    local backup_base="${2:-/var/backups/init_script}"
-    [[ ! -d "$dir" ]] && return 0
-    
-    local timestamp=$(date +%Y%m%d_%H%M%S)
-    local backup_dest="${backup_base}/$(basename "$dir")_${timestamp}"
-    mkdir -p "$backup_base"
-    
-    if cp -rp "$dir" "$backup_dest"; then
-        log_info "已备份目录: $backup_dest"
-        return 0
-    else
-        log_error "备份目录失败: $dir"
-        return 1
-    fi
-}
-
-command_exists() { command -v "$1" &>/dev/null; }
-
-service_exists() {
-    local service="$1"
-    if command_exists systemctl; then
-        systemctl list-unit-files "${service}.service" &>/dev/null
-    elif command_exists service; then
-        service "$service" status &>/dev/null
-    else
-        return 1
-    fi
+check_network() {
+    curl -fsSL --connect-timeout 5 \
+        https://mirrors.tuna.tsinghua.edu.cn \
+        >/dev/null 2>&1
 }
 
 restart_service() {
     local service="$1"
     local fallback="${2:-}"
-    
-    if command_exists systemctl && systemctl is-active "$service" &>/dev/null; then
-        systemctl restart "$service"
-        return 0
+
+    if command_exists systemctl; then
+
+        if systemctl restart "$service" >/dev/null 2>&1; then
+            return 0
+        fi
+
+        if [[ -n "$fallback" ]]; then
+            systemctl restart "$fallback" >/dev/null 2>&1 && return 0
+        fi
     fi
-    
+
     if command_exists service; then
-        if service "$service" restart &>/dev/null; then return 0; fi
-        if [[ -n "$fallback" ]] && service "$fallback" restart &>/dev/null; then return 0; fi
+
+        if service "$service" restart >/dev/null 2>&1; then
+            return 0
+        fi
+
+        if [[ -n "$fallback" ]]; then
+            service "$fallback" restart >/dev/null 2>&1 && return 0
+        fi
     fi
+
     return 1
 }
 
-safe_append() {
-    local file="$1" marker="$2" content="$3"
-    [[ ! -f "$file" ]] && touch "$file"
-    grep -qF "$marker" "$file" 2>/dev/null && return 1
-    
-    { echo ""; echo "$marker"; echo "$content"; } >> "$file"
-    return 0
-}
-
-# ==================== 系统检测函数 ====================
-
 check_root() {
     if [[ $EUID -ne 0 ]]; then
-        log_error "此脚本必须以 root 权限运行"
-        log_info "请使用: sudo $0"
+        log_error "请使用 root 权限运行"
+
+        echo ""
+        echo "sudo bash $0"
+        echo ""
+
         exit 1
     fi
 }
 
 get_distro_info() {
-    [[ ! -f /etc/os-release ]] && { log_error "无法识别系统发行版: /etc/os-release 不存在"; exit 1; }
-    . /etc/os-release
-    
-    DISTRO_ID="$ID"
-    DISTRO_VERSION_ID="${VERSION_ID:-rolling}"
-    DISTRO_NAME="${PRETTY_NAME:-$ID}"
-    DISTRO_ID_LIKE="${ID_LIKE:-}"
-    DISTRO_VERSION="${VERSION_ID%%.*}"
-    
-    if command_exists lsb_release; then
-        DISTRO_CODENAME=$(lsb_release -cs 2>/dev/null || echo "")
+    if [[ ! -f /etc/os-release ]]; then
+        log_error "无法识别系统"
+        exit 1
     fi
-    [[ -z "$DISTRO_CODENAME" && -n "$VERSION_CODENAME" ]] && DISTRO_CODENAME="$VERSION_CODENAME"
+
+    . /etc/os-release
+
+    DISTRO_ID="${ID:-}"
+    DISTRO_VERSION_ID="${VERSION_ID:-rolling}"
+    DISTRO_NAME="${PRETTY_NAME:-Unknown}"
+    DISTRO_ID_LIKE="${ID_LIKE:-}"
+    DISTRO_VERSION="${DISTRO_VERSION_ID%%.*}"
+
+    if command_exists lsb_release; then
+        DISTRO_CODENAME=$(lsb_release -cs 2>/dev/null || true)
+    fi
+
+    if [[ -z "${DISTRO_CODENAME:-}" ]]; then
+        DISTRO_CODENAME="${VERSION_CODENAME:-}"
+    fi
 }
 
-is_debian_family() { [[ "$DISTRO_ID" == "ubuntu" || "$DISTRO_ID" == "debian" || "$DISTRO_ID_LIKE" =~ debian ]]; }
-is_redhat_family() { [[ "$DISTRO_ID" == "centos" || "$DISTRO_ID" == "rocky" || "$DISTRO_ID" == "almalinux" || "$DISTRO_ID" == "rhel" || "$DISTRO_ID_LIKE" =~ rhel ]]; }
-is_arch_family()   { [[ "$DISTRO_ID" == "arch" || "$DISTRO_ID_LIKE" =~ arch || "$DISTRO_ID" == "manjaro" ]]; }
+is_debian_family() {
+    [[ "$DISTRO_ID" == "ubuntu" || \
+       "$DISTRO_ID" == "debian" || \
+       "$DISTRO_ID_LIKE" =~ debian ]]
+}
+
+is_redhat_family() {
+    [[ "$DISTRO_ID" == "centos" || \
+       "$DISTRO_ID" == "rocky" || \
+       "$DISTRO_ID" == "almalinux" || \
+       "$DISTRO_ID" == "rhel" || \
+       "$DISTRO_ID_LIKE" =~ rhel ]]
+}
+
+is_arch_family() {
+    [[ "$DISTRO_ID" == "arch" || \
+       "$DISTRO_ID" == "manjaro" || \
+       "$DISTRO_ID_LIKE" =~ arch ]]
+}
 
 get_pkg_manager() {
     if is_debian_family; then
+
         PKG_MANAGER="apt"
+
     elif is_redhat_family; then
-        command_exists dnf && PKG_MANAGER="dnf" || PKG_MANAGER="yum"
+
+        if command_exists dnf; then
+            PKG_MANAGER="dnf"
+        else
+            PKG_MANAGER="yum"
+        fi
+
     elif is_arch_family; then
+
         PKG_MANAGER="pacman"
+
     else
         log_error "不支持的发行版: $DISTRO_ID"
         exit 1
     fi
 }
 
-# ==================== 状态检测函数 ====================
-
 check_ssh_status() {
     local sshd_config="/etc/ssh/sshd_config"
-    [[ ! -f "$sshd_config" ]] && { STATUS_SSH="未安装"; return; }
-    grep -qE "^[[:space:]]*PermitRootLogin[[:space:]]+yes" "$sshd_config" 2>/dev/null && STATUS_SSH="已配置" || STATUS_SSH="未配置"
-}
 
-check_dir_status() {
-    local bashrc="/root/.bashrc"
-    local marker="# $MARKER_PREFIX - CD_OPT"
-    [[ -f "$bashrc" ]] && grep -qF "$marker" "$bashrc" 2>/dev/null && STATUS_DIR="已配置" || STATUS_DIR="未配置"
+    if [[ ! -f "$sshd_config" ]]; then
+        STATUS_SSH="未安装"
+        return
+    fi
+
+    if grep -qE \
+        "^[[:space:]]*PermitRootLogin[[:space:]]+yes" \
+        "$sshd_config" \
+        2>/dev/null; then
+
+        STATUS_SSH="已配置"
+
+    else
+        STATUS_SSH="未配置"
+    fi
 }
 
 check_mirror_status() {
-    local sources_list="/etc/apt/sources.list"
-    local repo_dir="/etc/yum.repos.d"
-    local mirrorlist="/etc/pacman.d/mirrorlist"
-    
+    local configured=false
+
     if is_debian_family; then
-        [[ -f "$sources_list" ]] && grep -qF "$MARKER_PREFIX" "$sources_list" 2>/dev/null && STATUS_MIRROR="Alice" STATUS_MIRROR="已配置" || STATUS_MIRROR="未配置"
+
+        grep -RqsF "$MARKER_PREFIX" /etc/apt 2>/dev/null \
+            && configured=true
+
     elif is_redhat_family; then
-        local found=false
-        for repo_file in "$repo_dir"/*.repo; do
-            if [[ -f "$repo_file" ]] && grep -qF "$MARKER_PREFIX" "$repo_file" 2>/dev/null; then found=true; break; fi
-        done
-        [[ "$found" == true ]] && STATUS_MIRROR="已配置" || STATUS_MIRROR="未配置"
+
+        grep -RqsF "$MARKER_PREFIX" /etc/yum.repos.d 2>/dev/null \
+            && configured=true
+
     elif is_arch_family; then
-        [[ -f "$mirrorlist" ]] && grep -qF "$MARKER_PREFIX" "$mirrorlist" 2>/dev/null && STATUS_MIRROR="已配置" || STATUS_MIRROR="未配置"
+
+        grep -qF "$MARKER_PREFIX" \
+            /etc/pacman.d/mirrorlist \
+            2>/dev/null \
+            && configured=true
+    fi
+
+    if [[ "$configured" == true ]]; then
+        STATUS_MIRROR="已配置"
     else
-        STATUS_MIRROR="不支持"
+        STATUS_MIRROR="未配置"
     fi
 }
 
 check_docker_status() {
     if command_exists docker; then
-        local version=$(docker --version 2>/dev/null || echo "unknown")
-        STATUS_DOCKER="已安装 ($version)"
+        STATUS_DOCKER="已安装"
     else
         STATUS_DOCKER="未安装"
     fi
@@ -245,492 +289,430 @@ check_docker_status() {
 
 check_all_status() {
     check_ssh_status
-    check_dir_status
     check_mirror_status
     check_docker_status
 }
 
-# ==================== 显示函数 ====================
-
 show_banner() {
     clear
+
     echo ""
     echo -e "${COLOR_CYAN}========================================${COLOR_NC}"
-    echo -e "${COLOR_CYAN}  Linux 服务器初始化工具${COLOR_NC} v$SCRIPT_VERSION"
+    echo -e "${COLOR_CYAN}  Linux 服务器初始化工具 v${SCRIPT_VERSION}${COLOR_NC}"
     echo -e "${COLOR_CYAN}========================================${COLOR_NC}"
     echo ""
 }
 
 show_system_info() {
     echo -e "${COLOR_BLUE}【系统信息】${COLOR_NC}"
+
     print_line
-    echo -e "  发行版:   ${COLOR_GREEN}$DISTRO_NAME${COLOR_NC}"
+
+    echo -e "  系统:     ${COLOR_GREEN}$DISTRO_NAME${COLOR_NC}"
     echo -e "  ID:       ${COLOR_GREEN}$DISTRO_ID${COLOR_NC}"
     echo -e "  版本:     ${COLOR_GREEN}$DISTRO_VERSION_ID${COLOR_NC}"
     echo -e "  包管理器: ${COLOR_GREEN}$PKG_MANAGER${COLOR_NC}"
+
     print_line
     echo ""
 }
 
 show_status() {
     echo -e "${COLOR_BLUE}【功能状态】${COLOR_NC}"
+
     print_line
-    
-    local status_color
-    [[ "$STATUS_SSH" == "已配置" ]] && status_color=$COLOR_GREEN || status_color=$COLOR_YELLOW
-    echo -e "  [1] SSH 配置          ${status_color}$STATUS_SSH${COLOR_NC}"
-    
-    [[ "$STATUS_DIR" == "已配置" ]] && status_color=$COLOR_GREEN || status_color=$COLOR_YELLOW
-    echo -e "  [2] 默认登录目录      ${status_color}$STATUS_DIR${COLOR_NC}"
-    
-    [[ "$STATUS_MIRROR" == "已配置" ]] && status_color=$COLOR_GREEN || status_color=$COLOR_YELLOW
-    echo -e "  [3] 软件源配置        ${status_color}$STATUS_MIRROR${COLOR_NC}"
-    
-    [[ "$STATUS_DOCKER" == "未安装" ]] && status_color=$COLOR_YELLOW || status_color=$COLOR_GREEN
-    echo -e "  [4] Docker 安装       ${status_color}$STATUS_DOCKER${COLOR_NC}"
-    
+
+    echo -e "  [1] SSH         ${COLOR_GREEN}$STATUS_SSH${COLOR_NC}"
+    echo -e "  [2] 软件源      ${COLOR_GREEN}$STATUS_MIRROR${COLOR_NC}"
+    echo -e "  [3] Docker      ${COLOR_GREEN}$STATUS_DOCKER${COLOR_NC}"
+
     print_line
     echo ""
 }
 
 show_main_menu() {
     echo -e "${COLOR_BLUE}【操作菜单】${COLOR_NC}"
+
     print_line
+
     echo -e "  ${COLOR_CYAN}[1]${COLOR_NC} 配置 SSH"
-    echo -e "  ${COLOR_CYAN}[2]${COLOR_NC} 配置默认登录目录"
-    echo -e "  ${COLOR_CYAN}[3]${COLOR_NC} 配置软件源"
-    echo -e "  ${COLOR_CYAN}[4]${COLOR_NC} 安装 Docker"
-    echo -e "  ${COLOR_CYAN}[5]${COLOR_NC} 一键初始化"
-    echo -e "  ${COLOR_CYAN}[6]${COLOR_NC} 检查系统状态"
+    echo -e "  ${COLOR_CYAN}[2]${COLOR_NC} 配置软件源"
+    echo -e "  ${COLOR_CYAN}[3]${COLOR_NC} 安装 Docker"
+    echo -e "  ${COLOR_CYAN}[4]${COLOR_NC} 一键初始化"
+    echo -e "  ${COLOR_CYAN}[5]${COLOR_NC} 刷新状态"
     echo -e "  ${COLOR_CYAN}[0]${COLOR_NC} 退出"
+
     print_line
     echo ""
 }
 
-show_mirror_menu() {
-    echo ""
-    echo -e "${COLOR_BLUE}【选择镜像源】${COLOR_NC}"
-    print_line
-    echo -e "  ${COLOR_CYAN}[1]${COLOR_NC} 清华源 (TUNA) ${COLOR_GREEN}- 推荐${COLOR_NC}"
-    echo -e "  ${COLOR_CYAN}[2]${COLOR_NC} 中科大源 (USTC)"
-    echo -e "  ${COLOR_CYAN}[3]${COLOR_NC} 阿里源 (Aliyun)"
-    echo -e "  ${COLOR_CYAN}[4]${COLOR_NC} 跳过"
-    print_line
-    echo ""
+validate_sshd_config() {
+    local config="$1"
+
+    if command_exists sshd; then
+        sshd -t -f "$config"
+    else
+        return 0
+    fi
 }
 
-# ==================== SSH 配置 ====================
+append_or_replace_sshd_option() {
+    local file="$1"
+    local key="$2"
+    local value="$3"
+
+    sed -ri "/^[#[:space:]]*${key}[[:space:]]+/d" "$file"
+
+    echo "${key} ${value}" >> "$file"
+}
 
 configure_ssh() {
     log_step "配置 SSH"
+
     local sshd_config="/etc/ssh/sshd_config"
-    local modified=false
-    
-    [[ ! -f "$sshd_config" ]] && { log_warn "SSH 配置文件不存在: $sshd_config"; return 0; }
-    
-    if grep -qE "^[[:space:]]*PermitRootLogin[[:space:]]+yes" "$sshd_config"; then
-        log_skip "PermitRootLogin 已设置为 yes"
-    else
-        backup_file "$sshd_config"
-        local tmp_file=$(mktemp)
-        local found=false
-        
-        while IFS= read -r line || [[ -n "$line" ]]; do
-            if [[ "$line" =~ ^[[:space:]]*#?[[:space:]]*PermitRootLogin ]]; then
-                echo "PermitRootLogin yes" >> "$tmp_file"
-                found=true
-            else
-                echo "$line" >> "$tmp_file"
-            fi
-        done < "$sshd_config"
-        
-        if [[ "$found" == false ]]; then
-            echo "" >> "$tmp_file"
-            echo "# $MARKER_PREFIX - PermitRootLogin" >> "$tmp_file"
-            echo "PermitRootLogin yes" >> "$tmp_file"
-        fi
-        
-        mv "$tmp_file" "$sshd_config"
-        chmod 600 "$sshd_config"
-        modified=true
-        log_done "已设置 PermitRootLogin yes"
+
+    if [[ ! -f "$sshd_config" ]]; then
+        log_warn "未安装 SSH"
+        return
     fi
-    
-    if confirm "是否禁用 SSH 密码登录（仅允许密钥登录）？" "n"; then
-        if grep -qE "^[[:space:]]*PasswordAuthentication[[:space:]]+no" "$sshd_config"; then
-            log_skip "PasswordAuthentication 已设置为 no"
+
+    backup_file "$sshd_config" || return 1
+
+    local tmp
+    tmp=$(create_temp_file)
+
+    cp "$sshd_config" "$tmp"
+
+    append_or_replace_sshd_option \
+        "$tmp" \
+        "PermitRootLogin" \
+        "yes"
+
+    append_or_replace_sshd_option \
+        "$tmp" \
+        "PubkeyAuthentication" \
+        "yes"
+
+    append_or_replace_sshd_option \
+        "$tmp" \
+        "PermitEmptyPasswords" \
+        "no"
+
+    append_or_replace_sshd_option \
+        "$tmp" \
+        "MaxAuthTries" \
+        "3"
+
+    if confirm "禁用 SSH 密码登录？" "n"; then
+
+        if [[ -f /root/.ssh/authorized_keys ]]; then
+
+            append_or_replace_sshd_option \
+                "$tmp" \
+                "PasswordAuthentication" \
+                "no"
+
         else
-            backup_file "$sshd_config"
-            local tmp_file2=$(mktemp)
-            local found_pwd=false
-            
-            while IFS= read -r line || [[ -n "$line" ]]; do
-                if [[ "$line" =~ ^[[:space:]]*#?[[:space:]]*PasswordAuthentication ]]; then
-                    echo "PasswordAuthentication no" >> "$tmp_file2"
-                    found_pwd=true
-                else
-                    echo "$line" >> "$tmp_file2"
-                fi
-            done < "$sshd_config"
-            
-            if [[ "$found_pwd" == false ]]; then
-                echo "" >> "$tmp_file2"
-                echo "# $MARKER_PREFIX - PasswordAuthentication" >> "$tmp_file2"
-                echo "PasswordAuthentication no" >> "$tmp_file2"
-            fi
-            
-            mv "$tmp_file2" "$sshd_config"
-            chmod 600 "$sshd_config"
-            modified=true
-            log_done "已禁用密码登录"
+            log_warn "未检测到 authorized_keys"
+            log_warn "跳过禁用密码登录"
         fi
     fi
-    
-    if [[ "$modified" == true ]]; then
-        restart_service "sshd" "ssh" && log_done "SSH 服务已重启" || log_warn "请手动重启 SSH 服务"
+
+    if ! validate_sshd_config "$tmp"; then
+        log_error "SSH 配置校验失败"
+        return 1
     fi
+
+    cp "$tmp" "$sshd_config"
+
+    chmod 600 "$sshd_config"
+
+    if restart_service sshd ssh; then
+        log_done "SSH 服务已重启"
+    else
+        log_warn "请手动重启 SSH"
+    fi
+
     log_done "SSH 配置完成"
 }
 
-# ==================== 默认目录配置 ====================
-
-configure_default_dir() {
-    log_step "配置默认登录目录"
-    local target_dir="/opt"
-    local bashrc="/root/.bashrc"
-    local marker="# $MARKER_PREFIX - CD_OPT"
-    local content="if [[ -d $target_dir ]]; then cd $target_dir; fi"
-    
-    [[ ! -d "$target_dir" ]] && { mkdir -p "$target_dir"; log_info "已创建目录: $target_dir"; }
-    [[ ! -f "$bashrc" ]] && { touch "$bashrc"; log_info "已创建: $bashrc"; }
-    
-    if grep -qF "$marker" "$bashrc" 2>/dev/null; then
-        log_skip "默认目录已配置为 $target_dir"
-        return 0
-    fi
-    
-    safe_append "$bashrc" "$marker" "$content" && log_done "已设置 root 登录默认目录: $target_dir" || log_skip "默认目录已配置"
-}
-
-# ==================== 软件源配置 ====================
-
 get_mirror_url() {
     case "$1" in
-        tsinghua) echo "https://mirrors.tuna.tsinghua.edu.cn" ;;
-        ustc)     echo "https://mirrors.ustc.edu.cn" ;;
-        aliyun)   echo "https://mirrors.aliyun.com" ;;
-        *)        echo "" ;;
+        tsinghua)
+            echo "https://mirrors.tuna.tsinghua.edu.cn"
+            ;;
+        ustc)
+            echo "https://mirrors.ustc.edu.cn"
+            ;;
+        aliyun)
+            echo "https://mirrors.aliyun.com"
+            ;;
+        *)
+            echo ""
+            ;;
     esac
 }
 
-configure_apt_mirror() {
+configure_debian_apt_mirror() {
     local mirror="$1"
-    local mirror_url=$(get_mirror_url "$mirror")
-    [[ -z "$mirror_url" ]] && { log_error "无效的镜像源: $mirror"; return 1; }
-    
-    local sources_list="/etc/apt/sources.list"
-    local sources_list_d="/etc/apt/sources.list.d"
-    
-    backup_file "$sources_list"
-    [[ -d "$sources_list_d" ]] && backup_dir "$sources_list_d"
-    
-    local codename="$DISTRO_CODENAME"
-    [[ -z "$codename" ]] && { log_error "无法获取系统 codename"; return 1; }
-    log_info "系统 codename: $codename"
-    
-    if [[ "$DISTRO_ID" == "ubuntu" ]]; then
-        cat > "$sources_list" <<EOF
-# $MARKER_PREFIX - Ubuntu APT Sources
-# Mirror: $mirror
-# Codename: $codename
 
-deb $mirror_url/ubuntu/ $codename main restricted universe multiverse
-deb $mirror_url/ubuntu/ $codename-updates main restricted universe multiverse
-deb $mirror_url/ubuntu/ $codename-backports main restricted universe multiverse
-deb $mirror_url/ubuntu/ $codename-security main restricted universe multiverse
+    local mirror_url
+    mirror_url=$(get_mirror_url "$mirror")
+
+    backup_file /etc/apt/sources.list || return 1
+
+    cat > /etc/apt/sources.list <<EOF
+# $MARKER_PREFIX
+
+deb $mirror_url/debian/ $DISTRO_CODENAME main contrib non-free-firmware
+deb $mirror_url/debian/ ${DISTRO_CODENAME}-updates main contrib non-free-firmware
+deb $mirror_url/debian-security ${DISTRO_CODENAME}-security main contrib non-free-firmware
 EOF
-    elif [[ "$DISTRO_ID" == "debian" ]]; then
-        local security_suffix="updates"
-        [[ "$DISTRO_VERSION_ID" -ge 12 ]] && security_suffix="security"
-        
-        cat > "$sources_list" <<EOF
-# $MARKER_PREFIX - Debian APT Sources
-# Mirror: $mirror
-# Codename: $codename
 
-deb $mirror_url/debian/ $codename main contrib non-free-firmware
-deb $mirror_url/debian/ $codename-updates main contrib non-free-firmware
-deb $mirror_url/debian-security/ $codename-$security_suffix main contrib non-free-firmware
+    if apt update; then
+        log_done "APT 源更新完成"
+    else
+        log_error "APT 更新失败"
+        return 1
+    fi
+}
+
+configure_ubuntu_apt_mirror() {
+    local mirror="$1"
+
+    local mirror_url
+    mirror_url=$(get_mirror_url "$mirror")
+
+    local sources_file="/etc/apt/sources.list"
+
+    if compgen -G "/etc/apt/sources.list.d/*.sources" >/dev/null; then
+
+        sources_file="/etc/apt/sources.list.d/ubuntu.sources"
+
+        backup_file "$sources_file" || return 1
+
+        cat > "$sources_file" <<EOF
+# $MARKER_PREFIX
+
+Types: deb
+URIs: $mirror_url/ubuntu
+Suites: $DISTRO_CODENAME ${DISTRO_CODENAME}-updates ${DISTRO_CODENAME}-backports
+Components: main restricted universe multiverse
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+
+Types: deb
+URIs: $mirror_url/ubuntu
+Suites: ${DISTRO_CODENAME}-security
+Components: main restricted universe multiverse
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+EOF
+
+    else
+
+        backup_file "$sources_file" || return 1
+
+        cat > "$sources_file" <<EOF
+# $MARKER_PREFIX
+
+deb $mirror_url/ubuntu/ $DISTRO_CODENAME main restricted universe multiverse
+deb $mirror_url/ubuntu/ ${DISTRO_CODENAME}-updates main restricted universe multiverse
+deb $mirror_url/ubuntu/ ${DISTRO_CODENAME}-backports main restricted universe multiverse
+deb $mirror_url/ubuntu/ ${DISTRO_CODENAME}-security main restricted universe multiverse
 EOF
     fi
-    
-    log_done "已更新 APT 源配置"
-    log_info "正在更新软件包缓存..."
-    apt update && log_done "软件包缓存更新成功" || log_warn "软件包缓存更新失败，请检查网络连接"
-}
 
-configure_yum_mirror() {
-    local mirror="$1"
-    local mirror_url=$(get_mirror_url "$mirror")
-    [[ -z "$mirror_url" ]] && { log_error "无效的镜像源: $mirror"; return 1; }
-    
-    local repo_dir="/etc/yum.repos.d"
-    backup_dir "$repo_dir"
-    
-    local major_version="$DISTRO_VERSION"
-    log_info "系统主版本: $major_version"
-    
-    case "$DISTRO_ID" in
-        centos)    configure_centos_repo "$mirror_url" "$major_version" "$repo_dir" ;;
-        rocky)     configure_rocky_repo "$mirror_url" "$major_version" "$repo_dir" ;;
-        almalinux) configure_alma_repo "$mirror_url" "$major_version" "$repo_dir" ;;
-        *) log_error "不支持的发行版: $DISTRO_ID"; return 1 ;;
-    esac
-    
-    log_done "已更新 YUM/DNF 源配置"
-    log_info "正在更新软件包缓存..."
-    $PKG_MANAGER makecache && log_done "软件包缓存更新成功" || log_warn "软件包缓存更新失败，请检查网络连接"
+    if apt update; then
+        log_done "APT 源更新完成"
+    else
+        log_error "APT 更新失败"
+        return 1
+    fi
 }
 
 configure_pacman_mirror() {
-    local mirror="$1"
-    local mirror_url
-    
-    case "$mirror" in
-        tsinghua) mirror_url="Server = https://mirrors.tuna.tsinghua.edu.cn/archlinux/\$repo/os/\$arch" ;;
-        ustc)     mirror_url="Server = https://mirrors.ustc.edu.cn/archlinux/\$repo/os/\$arch" ;;
-        aliyun)   mirror_url="Server = https://mirrors.aliyun.com/archlinux/\$repo/os/\$arch" ;;
-        *) log_error "无效的镜像源: $mirror"; return 1 ;;
-    esac
-    
     local mirrorlist="/etc/pacman.d/mirrorlist"
-    backup_file "$mirrorlist"
-    
+
+    backup_file "$mirrorlist" || return 1
+
     cat > "$mirrorlist" <<EOF
-# $MARKER_PREFIX - Arch Linux Mirrorlist
-# Mirror: $mirror
+# $MARKER_PREFIX
 
-$mirror_url
+Server = https://mirrors.tuna.tsinghua.edu.cn/archlinux/\$repo/os/\$arch
+Server = https://mirrors.ustc.edu.cn/archlinux/\$repo/os/\$arch
+Server = https://mirrors.aliyun.com/archlinux/\$repo/os/\$arch
 EOF
 
-    log_done "已更新 Pacman 源配置"
-    log_info "正在更新软件包缓存..."
-    pacman -Syy && log_done "软件包缓存更新成功" || log_warn "软件包缓存更新失败，请检查网络连接"
-}
-
-configure_centos_repo() {
-    local mirror_url="$1" version="$2" repo_dir="$3"
-    if [[ "$version" -ge 8 ]]; then
-        cat > "$repo_dir/CentOS-Stream-Base.repo" <<EOF
-# $MARKER_PREFIX - CentOS Stream Repos
-# Mirror: $mirror_url
-# Version: $version
-
-[baseos]
-name=CentOS Stream $version - BaseOS
-baseurl=$mirror_url/centos-stream/$version-stream/BaseOS/\$basearch/os/
-gpgcheck=1
-gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-centosofficial
-
-[appstream]
-name=CentOS Stream $version - AppStream
-baseurl=$mirror_url/centos-stream/$version-stream/AppStream/\$basearch/os/
-gpgcheck=1
-gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-centosofficial
-EOF
+    if pacman -Syy; then
+        log_done "Pacman 源更新完成"
     else
-        cat > "$repo_dir/CentOS-Base.repo" <<EOF
-# $MARKER_PREFIX - CentOS Repos
-# Mirror: $mirror_url
-# Version: $version
-
-[base]
-name=CentOS-$version - Base
-baseurl=$mirror_url/centos/$version/os/\$basearch/
-gpgcheck=1
-gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-CentOS-$version
-
-[updates]
-name=CentOS-$version - Updates
-baseurl=$mirror_url/centos/$version/updates/\$basearch/
-gpgcheck=1
-gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-CentOS-$version
-
-[extras]
-name=CentOS-$version - Extras
-baseurl=$mirror_url/centos/$version/extras/\$basearch/
-gpgcheck=1
-gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-CentOS-$version
-EOF
+        log_error "Pacman 更新失败"
+        return 1
     fi
-}
-
-configure_rocky_repo() {
-    local mirror_url="$1" version="$2" repo_dir="$3"
-    cat > "$repo_dir/rocky.repo" <<EOF
-# $MARKER_PREFIX - Rocky Linux Repos
-# Mirror: $mirror_url
-# Version: $version
-
-[baseos]
-name=Rocky Linux $version - BaseOS
-baseurl=$mirror_url/rocky/$version/BaseOS/\$basearch/os/
-gpgcheck=1
-gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-rocky-$version
-
-[appstream]
-name=Rocky Linux $version - AppStream
-baseurl=$mirror_url/rocky/$version/AppStream/\$basearch/os/
-gpgcheck=1
-gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-rocky-$version
-EOF
-}
-
-configure_alma_repo() {
-    local mirror_url="$1" version="$2" repo_dir="$3"
-    cat > "$repo_dir/almalinux.repo" <<EOF
-# $MARKER_PREFIX - AlmaLinux Repos
-# Mirror: $mirror_url
-# Version: $version
-
-[baseos]
-name=AlmaLinux $version - BaseOS
-baseurl=$mirror_url/almalinux/$version/BaseOS/\$basearch/os/
-gpgcheck=1
-gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-AlmaLinux-$version
-
-[appstream]
-name=AlmaLinux $version - AppStream
-baseurl=$mirror_url/almalinux/$version/AppStream/\$basearch/os/
-gpgcheck=1
-gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-AlmaLinux-$version
-EOF
 }
 
 configure_mirror() {
     log_step "配置软件源"
-    show_mirror_menu
-    
+
+    echo "1. 清华"
+    echo "2. 中科大"
+    echo "3. 阿里云"
+    echo "4. 跳过"
+    echo ""
+
     local choice
-    read -r -p "请输入选项 [1-4]: " choice
-    
-    local mirror
+    local mirror=""
+
+    read -r -p "请选择 [1-4]: " choice || true
+
     case "$choice" in
-        1) mirror="tsinghua" ;;
-        2) mirror="ustc" ;;
-        3) mirror="aliyun" ;;
-        *) mirror="skip" ;;
+        1)
+            mirror="tsinghua"
+            ;;
+        2)
+            mirror="ustc"
+            ;;
+        3)
+            mirror="aliyun"
+            ;;
+        *)
+            return
+            ;;
     esac
-    
-    [[ "$mirror" == "skip" ]] && { log_info "跳过软件源配置"; return 0; }
-    log_info "使用镜像: $mirror"
-    
-    if is_debian_family; then
-        configure_apt_mirror "$mirror"
-    elif is_redhat_family; then
-        configure_yum_mirror "$mirror"
-    elif is_arch_family; then
-        configure_pacman_mirror "$mirror"
-    else
-        log_error "不支持的发行版: $DISTRO_ID"
+
+    if ! check_network; then
+        log_warn "网络异常"
         return 1
     fi
-}
 
-# ==================== Docker 安装 ====================
+    if is_debian_family; then
+
+        if [[ "$DISTRO_ID" == "ubuntu" ]]; then
+            configure_ubuntu_apt_mirror "$mirror"
+        else
+            configure_debian_apt_mirror "$mirror"
+        fi
+
+    elif is_arch_family; then
+
+        configure_pacman_mirror
+
+    else
+        log_warn "暂未支持当前发行版"
+    fi
+}
 
 install_docker() {
     log_step "安装 Docker"
-    
+
     if command_exists docker; then
-        local docker_version=$(docker --version 2>/dev/null || echo "unknown")
-        log_skip "Docker 已安装: $docker_version"
-        
-        if command_exists systemctl && ! systemctl is-active docker &>/dev/null; then
-            systemctl start docker && systemctl enable docker
-            log_done "Docker 服务已启动并设置开机自启"
-        fi
-        return 0
+        log_skip "Docker 已安装"
+        return
     fi
-    
-    log_info "正在通过 Docker 官方一键脚本获取最新稳定版..."
-    if curl -fsSL https://get.docker.com | bash; then
-        log_done "Docker 核心组件及常用插件安装成功"
-    else
-        log_error "Docker 官方安装脚本执行失败，请检查网络或 DNS 设置"
+
+    if ! check_network; then
+        log_warn "网络异常"
         return 1
     fi
-    
-    if command_exists systemctl; then
-        systemctl start docker && systemctl enable docker
-        log_done "Docker 服务已启动并设置开机自启"
+
+    local docker_script
+    docker_script=$(create_temp_file)
+
+    if ! curl --fail --show-error --location \
+        https://get.docker.com \
+        -o "$docker_script"; then
+
+        log_error "Docker 脚本下载失败"
+        return 1
     fi
-    
-    if [[ -n "$SUDO_USER" ]]; then
-        if confirm "是否将用户 $SUDO_USER 加入 docker 组？"; then
-            if getent group docker &>/dev/null; then
-                usermod -aG docker "$SUDO_USER"
-                log_done "已将 $SUDO_USER 加入 docker 组（需重新登录生效）"
-            else
-                log_warn "docker 组不存在"
-            fi
+
+    if ! bash "$docker_script"; then
+        log_error "Docker 安装失败"
+        return 1
+    fi
+
+    if command_exists systemctl; then
+
+        systemctl enable docker >/dev/null 2>&1 || true
+        systemctl start docker >/dev/null 2>&1 || true
+    fi
+
+    if [[ -n "${SUDO_USER:-}" ]]; then
+
+        if getent group docker >/dev/null 2>&1; then
+
+            usermod -aG docker "$SUDO_USER"
+
+            log_done "已加入 docker 组"
         fi
     fi
-}
 
-# ==================== 执行全部初始化 ====================
+    log_done "Docker 安装完成"
+}
 
 run_all() {
     log_step "一键初始化"
-    
-    if confirm "即将执行所有配置和安装步骤，是否继续？" "n"; then
-        configure_ssh
-        configure_default_dir
-        configure_mirror
-        install_docker
-        
-        echo ""
-        echo -e "${COLOR_GREEN}╔════════════════════════════════════════════════╗${COLOR_NC}"
-        echo -e "${COLOR_GREEN}║${COLOR_NC}          初始化完成                            ${COLOR_GREEN}║${COLOR_NC}"
-        echo -e "${COLOR_GREEN}╚════════════════════════════════════════════════╝${COLOR_NC}"
-        echo ""
-    else
-        log_info "已取消"
-    fi
-}
 
-# ==================== 主循环 ====================
+    if ! confirm "确认执行全部操作？" "n"; then
+        return
+    fi
+
+    configure_ssh
+    configure_mirror
+    install_docker
+
+    echo ""
+    echo -e "${COLOR_GREEN}初始化完成${COLOR_NC}"
+    echo ""
+}
 
 main_loop() {
     while true; do
+
         check_all_status
-        
+
         show_banner
         show_system_info
         show_status
         show_main_menu
-        
+
         local choice
-        read -r -p "请选择操作 [0-6]: " choice
+
+        read -r -p "请选择 [0-5]: " choice || true
+
         echo ""
-        
+
         case "$choice" in
-            1) configure_ssh ;;
-            2) configure_default_dir ;;
-            3) configure_mirror ;;
-            4) install_docker ;;
-            5) run_all ;;
-            6) check_all_status; show_banner; show_system_info; show_status ;;
-            0) echo -e "${COLOR_CYAN}感谢使用，再见！${COLOR_NC}\n"; exit 0 ;;
-            *) log_warn "无效选项: $choice" ;;
+            1)
+                configure_ssh
+                ;;
+            2)
+                configure_mirror
+                ;;
+            3)
+                install_docker
+                ;;
+            4)
+                run_all
+                ;;
+            5)
+                check_all_status
+                ;;
+            0)
+                echo "Bye"
+                echo ""
+
+                exit 0
+                ;;
+            *)
+                log_warn "无效选项"
+                ;;
         esac
-        
+
         echo ""
-        read -r -p "按回车键继续..."
+
+        read -r -p "按回车继续..." || true
     done
 }
-
-# ==================== 入口 ====================
 
 main() {
     check_root
